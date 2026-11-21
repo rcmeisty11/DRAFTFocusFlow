@@ -1,0 +1,28 @@
+rules_version = '2';
+
+// Phones sign in anonymously and may only WRITE their own session logs.
+// Nobody can read from a phone; the team reads with the Admin SDK (ml/pull_logs.py),
+// which bypasses these rules. Writes are idempotent, so a retried upload may overwrite
+// documents it created itself, but never someone else's.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function ownsNew()  { return request.resource.data.uid == request.auth.uid; }
+    function ownsOld()  { return resource == null || resource.data.uid == request.auth.uid; }
+
+    match /sessions/{sessionId} {
+      allow create, update: if signedIn() && ownsNew() && ownsOld();
+      allow read, delete: if false;
+
+      match /events/{eventId} {
+        allow create, update: if signedIn() && ownsNew() && ownsOld()
+                              && request.resource.data.session_id == sessionId
+                              && request.resource.data.event_id == eventId;
+        allow read, delete: if false;
+      }
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}

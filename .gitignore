@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Xcode / SwiftPM build output
+ios/build/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Firebase config (contains API keys) — add locally from the Firebase console
+GoogleService-Info.plist
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# old nested ios repo (backup)
+ios/.git.bak/
