@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 enum Screen: Equatable { case home, active, onBreak, summary }
 
@@ -37,6 +38,9 @@ struct ActiveSession {
     var breakEnd: Date?
     var awayStart: Date?
     var awayIntervals: [(Date, Date)] = []
+    /// The current time out of the app is the phone being locked / going to sleep, not leaving
+    /// the app. It doesn't count as an exit or as away time.
+    var awayIsLock = false
     var exits: [Date] = []
     var pickups: [Date] = []
     var pauses = 0
@@ -72,6 +76,7 @@ final class SessionEngine {
     @ObservationIgnored private let motion = MotionMonitor()
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var isForeground = true
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// Debug-only time skip, so a 45-minute session can be demoed in a few minutes.
     @ObservationIgnored private var simOffset: TimeInterval = 0
 
@@ -82,6 +87,10 @@ final class SessionEngine {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             DispatchQueue.main.async { self?.tick() }
         }
+        // Fires ~10 s after the phone locks (when it has a passcode). We keep a short background
+        // task alive after leaving the app so this can arrive and reclassify the exit as a lock.
+        NotificationCenter.default.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.deviceLocked() }
         uploadPending()
     }
 
@@ -106,7 +115,7 @@ final class SessionEngine {
         guard let s = session else { return nil }
         let t = clock(), lo = t.addingTimeInterval(-300)
         var intervals = s.awayIntervals
-        if let a = s.awayStart { intervals.append((a, t)) }
+        if let a = s.awayStart, !s.awayIsLock { intervals.append((a, t)) }
         var away = 0.0
         for (a, b) in intervals { let o = min(b, t).timeIntervalSince(max(a, lo)); if o > 0 { away += o } }
         let el = elapsed(s, at: t)
@@ -193,7 +202,8 @@ final class SessionEngine {
     func endSession() {
         guard var s = session else { return }
         let t = clock()
-        if let a = s.awayStart { s.awayIntervals.append((a, t)); s.awayStart = nil }
+        if let a = s.awayStart, !s.awayIsLock { s.awayIntervals.append((a, t)) }
+        s.awayStart = nil; s.awayIsLock = false
         if let p = s.pauseStart { s.pausedTotal += t.timeIntervalSince(p); s.pauseStart = nil }
         if let b = s.breakStart { s.breakTotal += t.timeIntervalSince(b); s.breakStart = nil }
         let el = elapsed(s, at: t)
@@ -353,11 +363,29 @@ final class SessionEngine {
         }
     }
 
+    /// True when the screen has just turned off, i.e. the phone was locked or auto-locked rather
+    /// than the student switching apps. The screen reports zero brightness once it's off.
+    private func screenIsOff() -> Bool {
+        #if targetEnvironment(simulator)
+        return false   // the Simulator's brightness isn't meaningful
+        #else
+        let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+        return (screen?.brightness ?? 1) <= 0
+        #endif
+    }
+
     private func appBackgrounded() {
         guard var s = session, s.awayStart == nil else { return }
         let t = clock()
         s.awayStart = t
+        if screenIsOff() {
+            s.awayIsLock = true
+            session = s
+            log(.appBackgrounded, ["screen_locked": true, "refocus_notification_scheduled": false])
+            return
+        }
         s.exits.append(t)
+        beginLockWatch()
         // iOS will suspend the app, so the model can't run while away. Schedule one refocus
         // notification for 3 minutes from now, if the policy would allow one then.
         if screen == .active, s.pauseStart == nil, prefs.refocusOn, overlay == nil,
@@ -370,19 +398,56 @@ final class SessionEngine {
             s.refocusNotificationHandled = false
         }
         session = s
-        log(.appBackgrounded, ["refocus_notification_scheduled": .bool(s.refocusNotificationScheduled)])
+        log(.appBackgrounded, ["screen_locked": false, "refocus_notification_scheduled": .bool(s.refocusNotificationScheduled)])
+    }
+
+    /// Keep running briefly after leaving the app so a lock notification can still reach us.
+    private func beginLockWatch() {
+        endLockWatch()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "lock-watch") { [weak self] in self?.endLockWatch() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.endLockWatch() }
+    }
+
+    private func endLockWatch() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    /// The phone locked shortly after we left the foreground: treat this time out of the app as a
+    /// lock, not an exit, and drop the refocus nudge.
+    private func deviceLocked() {
+        defer { endLockWatch() }
+        guard !isForeground, var s = session, let a = s.awayStart, !s.awayIsLock,
+              clock().timeIntervalSince(a) < 25 else { return }
+        s.awayIsLock = true
+        if let i = s.exits.lastIndex(of: a) { s.exits.remove(at: i) }
+        if s.refocusNotificationScheduled {
+            Notifications.shared.cancel([Notifications.refocusID])
+            s.refocusNotificationScheduled = false
+        }
+        session = s
+        log(.appBackgrounded, ["screen_locked": true, "reclassified": true])
     }
 
     private func appForegrounded() {
+        endLockWatch()
         guard var s = session, let a = s.awayStart else { return }
         let t = clock()
+        if s.awayIsLock {
+            // Phone was locked/asleep, e.g. studying from a book. Not counted as time away.
+            s.awayStart = nil; s.awayIsLock = false
+            session = s
+            log(.appForegrounded, ["away_seconds": 0, "locked_seconds": .int(Int(t.timeIntervalSince(a))), "screen_locked": true])
+            return
+        }
         s.awayIntervals.append((a, t))
         s.awayStart = nil
         let scheduled = s.refocusNotificationScheduled
         s.refocusNotificationScheduled = false
         session = s
         let gone = t.timeIntervalSince(a)
-        log(.appForegrounded, ["away_seconds": .int(Int(gone))])
+        log(.appForegrounded, ["away_seconds": .int(Int(gone)), "screen_locked": false])
 
         Task { @MainActor in
             // Give a notification tap (didReceive) a moment to arrive first.
