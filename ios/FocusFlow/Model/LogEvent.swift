@@ -62,6 +62,7 @@ enum EventType: String {
     case checkinShown = "checkin_shown", checkinAnswered = "checkin_answered"
     case interventionShown = "intervention_shown", interventionResponded = "intervention_responded", interventionRated = "intervention_rated"
     case deviceMotion = "device_motion"
+    case onTrackShown = "on_track_shown", onTrackAnswered = "on_track_answered"
 }
 
 /// One line of the JSONL log. Field names match docs/data-schema.md (v0.1).

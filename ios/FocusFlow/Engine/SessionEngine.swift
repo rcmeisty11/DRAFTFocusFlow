@@ -7,11 +7,23 @@ enum Screen: Equatable { case home, active, onBreak, summary }
 
 enum ResumeReason: Equatable { case afterBreak, afterRefocus, afterAway(minutes: Int) }
 
+/// How a stretch out of the app is counted, decided when the student comes back.
+enum ReturnKind: String {
+    case onTheMove = "on_the_move"          // walked/drove around: counts, even if the phone was locked
+    case phoneDown = "phone_down"           // phone locked and still: doesn't count
+    case appSwitch = "app_switch"           // short trip out, no lock seen: counts
+    case assumedFocused = "assumed_focused" // longer, no lock seen, phone still: doesn't count
+    var countsAsAway: Bool { self == .onTheMove || self == .appSwitch }
+}
+
+enum OnTrackAnswer: String { case onTrack = "on_track", notSure = "not_sure", behind }
+
 /// Prompts drawn over the current screen.
 enum Overlay: Identifiable {
     case checkin(CheckIn)
     case intervention(Intervention)
     case resume(ResumeReason)
+    case onTrack(minutesOut: Int)
     case hand
 
     var id: String {
@@ -19,6 +31,7 @@ enum Overlay: Identifiable {
         case .checkin(let c): return c.id
         case .intervention(let i): return i.id
         case .resume: return "resume"
+        case .onTrack: return "on_track"
         case .hand: return "hand"
         }
     }
@@ -38,9 +51,9 @@ struct ActiveSession {
     var breakEnd: Date?
     var awayStart: Date?
     var awayIntervals: [(Date, Date)] = []
-    /// The current time out of the app is the phone being locked / going to sleep, not leaving
-    /// the app. It doesn't count as an exit or as away time.
+    /// A lock was detected during the current time out of the app (see `ReturnKind`).
     var awayIsLock = false
+    var lockSource: String?
     var exits: [Date] = []
     var pickups: [Date] = []
     var pauses = 0
@@ -77,6 +90,10 @@ final class SessionEngine {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var lockPoll: Timer?
+    @ObservationIgnored private let motionHistory = MotionHistory()
+    /// True between returning to the app and classifying the time out (motion history query).
+    @ObservationIgnored private var returnPending = false
     /// Debug-only time skip, so a 45-minute session can be demoed in a few minutes.
     @ObservationIgnored private var simOffset: TimeInterval = 0
 
@@ -88,9 +105,9 @@ final class SessionEngine {
             DispatchQueue.main.async { self?.tick() }
         }
         // Fires ~10 s after the phone locks (when it has a passcode). We keep a short background
-        // task alive after leaving the app so this can arrive and reclassify the exit as a lock.
+        // task alive after leaving the app so this can arrive.
         NotificationCenter.default.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
-                                               object: nil, queue: .main) { [weak self] _ in self?.deviceLocked() }
+                                               object: nil, queue: .main) { [weak self] _ in self?.deviceLocked(source: "protected_data_notification") }
         uploadPending()
     }
 
@@ -114,8 +131,7 @@ final class SessionEngine {
     func features() -> FeatureVector? {
         guard let s = session else { return nil }
         let t = clock(), lo = t.addingTimeInterval(-300)
-        var intervals = s.awayIntervals
-        if let a = s.awayStart, !s.awayIsLock { intervals.append((a, t)) }
+        let intervals = s.awayIntervals
         var away = 0.0
         for (a, b) in intervals { let o = min(b, t).timeIntervalSince(max(a, lo)); if o > 0 { away += o } }
         let el = elapsed(s, at: t)
@@ -170,11 +186,12 @@ final class SessionEngine {
         overlay = nil
         motion.start()
         Notifications.shared.requestPermission()
+        motionHistory.requestPermission()
     }
 
     func tick() {
         now = clock()
-        guard let s = session, isForeground else { return }
+        guard let s = session, isForeground, !returnPending else { return }
         if s.pauseStart != nil { return }
         if screen == .onBreak {
             if let end = s.breakEnd, now >= end { endBreak(early: false) }
@@ -202,8 +219,7 @@ final class SessionEngine {
     func endSession() {
         guard var s = session else { return }
         let t = clock()
-        if let a = s.awayStart, !s.awayIsLock { s.awayIntervals.append((a, t)) }
-        s.awayStart = nil; s.awayIsLock = false
+        s.awayStart = nil; s.awayIsLock = false   // an unclassified stretch isn't counted
         if let p = s.pauseStart { s.pausedTotal += t.timeIntervalSince(p); s.pauseStart = nil }
         if let b = s.breakStart { s.breakTotal += t.timeIntervalSince(b); s.breakStart = nil }
         let el = elapsed(s, at: t)
@@ -282,11 +298,11 @@ final class SessionEngine {
     }
 
     @discardableResult
-    func trigger(_ type: InterventionType, userInitiated: Bool, delivery: String = "in_app") -> Intervention? {
+    func trigger(_ type: InterventionType, userInitiated: Bool, delivery: String = "in_app", explanation: String? = nil) -> Intervention? {
         guard let f = features() else { return nil }
         let e = estimator.estimate(f, sensitivity: prefs.sensitivity)
         let iv = Intervention(id: shortID("iv_"), type: type, atMinute: f.session_elapsed_minutes, score: e.score,
-                              explanation: userInitiated ? "You asked for a hand." : InterventionPolicy.explanation(f),
+                              explanation: explanation ?? (userInitiated ? "You asked for a hand." : InterventionPolicy.explanation(f)),
                               userInitiated: userInitiated, delivery: delivery, response: nil)
         session?.interventions.append(iv)
         if !userInitiated { session?.lastInterventionAt = f.session_elapsed_minutes }
@@ -348,6 +364,19 @@ final class SessionEngine {
 
     // MARK: App lifecycle (the main "sensing" signal on iOS)
 
+    /// Time out of the app shorter than this, with no lock detected, counts as an app switch.
+    static let shortSwitchSeconds: TimeInterval = 120
+    /// Walking around while out of the app counts as away, even with the phone locked.
+    static let walkingSteps = 30
+    static let movingSecondsThreshold: TimeInterval = 60
+
+    static func classifyReturn(seconds: TimeInterval, locked: Bool, motion m: MotionHistory.Summary) -> ReturnKind {
+        if (m.steps ?? 0) >= walkingSteps || m.movingSeconds >= movingSecondsThreshold { return .onTheMove }
+        if locked { return .phoneDown }
+        if seconds < shortSwitchSeconds { return .appSwitch }
+        return .assumedFocused
+    }
+
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
@@ -374,85 +403,95 @@ final class SessionEngine {
         #endif
     }
 
+    /// Leaving the foreground. Nothing is counted yet: the stretch is classified when the student returns.
     private func appBackgrounded() {
         guard var s = session, s.awayStart == nil else { return }
         let t = clock()
         s.awayStart = t
-        if screenIsOff() {
-            s.awayIsLock = true
-            session = s
-            log(.appBackgrounded, ["screen_locked": true, "refocus_notification_scheduled": false])
-            return
-        }
-        s.exits.append(t)
-        beginLockWatch()
-        // iOS will suspend the app, so the model can't run while away. Schedule one refocus
-        // notification for 3 minutes from now, if the policy would allow one then.
-        if screen == .active, s.pauseStart == nil, prefs.refocusOn, overlay == nil,
-           let ctx = policyContext(elapsedOverride: elapsed(s, at: t) + 3),
-           InterventionPolicy.blockers(ctx, prefs: prefs).isEmpty {
-            let goal = s.goal.isEmpty ? s.task : s.goal
-            Notifications.shared.schedule(id: Notifications.refocusID, title: "Ready to get back to \(s.task)?",
-                                          body: "Your goal: \(goal)", after: 180)
-            s.refocusNotificationScheduled = true
-            s.refocusNotificationHandled = false
+        s.awayIsLock = screenIsOff()
+        s.lockSource = s.awayIsLock ? "screen_off" : nil
+        if !s.awayIsLock {
+            beginLockWatch()
+            // iOS will suspend the app, so the model can't run while away. Schedule one refocus
+            // notification for 3 minutes from now, if the policy would allow one then.
+            if screen == .active, s.pauseStart == nil, prefs.refocusOn, overlay == nil,
+               let ctx = policyContext(elapsedOverride: elapsed(s, at: t) + 3),
+               InterventionPolicy.blockers(ctx, prefs: prefs).isEmpty {
+                let goal = s.goal.isEmpty ? s.task : s.goal
+                Notifications.shared.schedule(id: Notifications.refocusID, title: "Ready to get back to \(s.task)?",
+                                              body: "Your goal: \(goal)", after: 180)
+                s.refocusNotificationScheduled = true
+                s.refocusNotificationHandled = false
+            }
         }
         session = s
-        log(.appBackgrounded, ["screen_locked": false, "refocus_notification_scheduled": .bool(s.refocusNotificationScheduled)])
+        log(.appBackgrounded, ["screen_locked": .bool(s.awayIsLock), "refocus_notification_scheduled": .bool(s.refocusNotificationScheduled)])
     }
 
-    /// Keep running briefly after leaving the app so a lock notification can still reach us.
+    /// Stay awake as long as iOS allows (~30 s) after leaving the app, checking for a lock. This
+    /// catches "home screen, then lock" as well as locking from inside the app.
     private func beginLockWatch() {
         endLockWatch()
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "lock-watch") { [weak self] in self?.endLockWatch() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.endLockWatch() }
+        lockPoll = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            if !UIApplication.shared.isProtectedDataAvailable { self?.deviceLocked(source: "protected_data_poll") }
+        }
     }
 
     private func endLockWatch() {
+        lockPoll?.invalidate(); lockPoll = nil
         guard backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
     }
 
-    /// The phone locked shortly after we left the foreground: treat this time out of the app as a
-    /// lock, not an exit, and drop the refocus nudge.
-    private func deviceLocked() {
-        defer { endLockWatch() }
-        guard !isForeground, var s = session, let a = s.awayStart, !s.awayIsLock,
-              clock().timeIntervalSince(a) < 25 else { return }
+    /// The phone locked while we were out of the app: drop the refocus nudge. Whether the time
+    /// counts is decided on return (walking around still counts).
+    private func deviceLocked(source: String) {
+        guard !isForeground, var s = session, s.awayStart != nil, !s.awayIsLock else { return }
+        endLockWatch()
         s.awayIsLock = true
-        if let i = s.exits.lastIndex(of: a) { s.exits.remove(at: i) }
+        s.lockSource = source
         if s.refocusNotificationScheduled {
             Notifications.shared.cancel([Notifications.refocusID])
             s.refocusNotificationScheduled = false
         }
         session = s
-        log(.appBackgrounded, ["screen_locked": true, "reclassified": true])
+        log(.appBackgrounded, ["screen_locked": true, "reclassified": true, "lock_source": .string(source)])
     }
 
     private func appForegrounded() {
         endLockWatch()
         guard var s = session, let a = s.awayStart else { return }
         let t = clock()
-        if s.awayIsLock {
-            // Phone was locked/asleep, e.g. studying from a book. Not counted as time away.
-            s.awayStart = nil; s.awayIsLock = false
-            session = s
-            log(.appForegrounded, ["away_seconds": 0, "locked_seconds": .int(Int(t.timeIntervalSince(a))), "screen_locked": true])
-            return
-        }
-        s.awayIntervals.append((a, t))
-        s.awayStart = nil
+        let locked = s.awayIsLock, lockSource = s.lockSource
+        s.awayStart = nil; s.awayIsLock = false; s.lockSource = nil
         let scheduled = s.refocusNotificationScheduled
         s.refocusNotificationScheduled = false
         session = s
+        returnPending = true   // hold the policy until this stretch is classified
         let gone = t.timeIntervalSince(a)
-        log(.appForegrounded, ["away_seconds": .int(Int(gone)), "screen_locked": false])
+        let wallFrom = a.addingTimeInterval(-simOffset), wallTo = Date()
 
         Task { @MainActor in
+            let m = await self.motionHistory.summary(from: wallFrom, to: wallTo)
             // Give a notification tap (didReceive) a moment to arrive first.
             try? await Task.sleep(nanoseconds: 700_000_000)
+            self.returnPending = false
             guard self.session?.id == s.id else { return }
+            let kind = Self.classifyReturn(seconds: gone, locked: locked, motion: m)
+            if kind.countsAsAway {
+                self.session?.exits.append(a)
+                self.session?.awayIntervals.append((a, t))
+            }
+            self.log(.appForegrounded, [
+                "away_seconds": .int(kind.countsAsAway ? Int(gone) : 0), "out_of_app_seconds": .int(Int(gone)),
+                "classification": .string(kind.rawValue), "screen_locked": .bool(locked),
+                "lock_source": lockSource.map { .string($0) } ?? .null,
+                "motion_history_available": .bool(m.available), "steps": m.steps.map { .int($0) } ?? .null,
+                "moving_seconds": .int(Int(m.movingSeconds)),
+            ])
+
             let delivered = scheduled ? await Notifications.shared.wasDelivered(Notifications.refocusID) : false
             Notifications.shared.cancel([Notifications.refocusID])
             if delivered, self.session?.refocusNotificationHandled == false,
@@ -461,9 +500,27 @@ final class SessionEngine {
                 self.respond(iv, .dismiss)
                 self.overlay = nil
             }
-            if self.overlay == nil, self.screen == .active, gone >= 120, (self.session?.mode ?? .timer) == .companion {
-                self.overlay = .resume(.afterAway(minutes: Int((gone / 60).rounded())))
+            if self.overlay == nil, self.screen == .active, self.session?.pauseStart == nil,
+               gone >= Self.shortSwitchSeconds, (self.session?.mode ?? .timer) == .companion {
+                let minutes = Int((gone / 60).rounded())
+                if kind.countsAsAway {
+                    self.overlay = .resume(.afterAway(minutes: minutes))
+                } else {
+                    self.overlay = .onTrack(minutesOut: minutes)
+                    self.log(.onTrackShown, ["classification": .string(kind.rawValue), "out_of_app_seconds": .int(Int(gone)),
+                                             "remaining_minutes": .int(self.remainingSeconds / 60)])
+                }
             }
+            self.tick()
+        }
+    }
+
+    /// Answer to "Are you on track to meet your goal?" after a stretch that wasn't counted as away.
+    func answerOnTrack(_ answer: OnTrackAnswer) {
+        log(.onTrackAnswered, ["answer": .string(answer.rawValue), "remaining_minutes": .int(remainingSeconds / 60)])
+        overlay = nil
+        if answer == .behind {
+            trigger(.refocus, userInitiated: true, delivery: "on_track_check", explanation: "You said you're behind on your goal.")
         }
     }
 

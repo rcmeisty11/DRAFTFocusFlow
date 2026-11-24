@@ -40,7 +40,7 @@ Never commit `GoogleService-Info.plist`, service-account keys, or participant da
 | Features over a 5-min window | `FeatureVector` in `Engine/SupportEstimator.swift` |
 | Lightweight model + rules baseline/fallback | `LogisticModel` (demo weights; drop in `support_model.json` to replace) and `RulesBaseline` |
 | Intervention policy (cooldown, snooze, warm-up, quiet, preferences) | `InterventionPolicy` |
-| Leaving the app (the main iOS signal) | `SessionEngine.scenePhaseChanged`: logs exits; schedules one refocus notification while away |
+| Leaving the app (the main iOS signal) | `SessionEngine.scenePhaseChanged`: each stretch out of the app is classified on return (`ReturnKind`) from lock detection + motion history (`MotionHistory`): walking around or a short app switch counts as away; phone locked and still, or 2+ min with no lock and no movement, doesn't (and asks "on track?"). Schedules one refocus notification while away |
 | Phone pickups | `Engine/MotionMonitor.swift` (device-motion only, no permission prompt) |
 | Check-ins with snapshot taken before the prompt | `SessionEngine.showCheckin` |
 | Guided break → resume card, refocus with next step | `Views/Overlays.swift`, `Views/BreakView.swift` |

@@ -15,6 +15,7 @@ struct OverlayHost: View {
                 case .checkin(let c): CheckInSheet(checkin: c)
                 case .intervention(let iv): InterventionCard(iv: iv)
                 case .resume(let r): ResumeCard(reason: r)
+                case .onTrack(let m): OnTrackCard(minutesOut: m)
                 case .hand: HandSheet()
                 }
             }
@@ -182,6 +183,37 @@ struct ResumeCard: View {
         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
         .background(bg, in: RoundedRectangle(cornerRadius: 14))
         .padding(.bottom, 10)
+    }
+}
+
+/// Shown on return after time out of the app that wasn't counted as away (phone down, or
+/// assumed focused): a quick self-report instead of guessing.
+struct OnTrackCard: View {
+    @Environment(SessionEngine.self) private var engine
+    let minutesOut: Int
+
+    var body: some View {
+        CardContainer {
+            PromptIcon(systemName: "flag.checkered", tint: .ffTeal).padding(.bottom, 12)
+            Text("Welcome back.").font(.title2.bold()).multilineTextAlignment(.center)
+            Text("Are you on track to meet your goal in the \(max(1, engine.remainingSeconds / 60)) min left?")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 4).padding(.bottom, 14)
+            if let s = engine.session {
+                VStack(alignment: .leading, spacing: 2) {
+                    Eyebrow(text: "Your goal", color: .ffIndigo)
+                    Text(s.goal.isEmpty ? s.task : s.goal).font(.body.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .background(Color.ffIndigo.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+                .padding(.bottom, 14)
+            }
+            Button("Yes, on track") { engine.answerOnTrack(.onTrack) }.buttonStyle(PrimaryButtonStyle())
+            HStack(spacing: 9) {
+                Button("Not sure") { engine.answerOnTrack(.notSure) }.buttonStyle(GhostButtonStyle())
+                Button("I'm behind") { engine.answerOnTrack(.behind) }.buttonStyle(GhostButtonStyle())
+            }
+            .padding(.top, 9)
+        }
     }
 }
 
